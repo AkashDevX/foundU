@@ -37,10 +37,12 @@
 	<string>CruLynk monitors your location while clocked in so you are automatically clocked out if you leave your work site, even when the app is in the background.</string>
 	<key>NSLocationAlwaysUsageDescription</key>
 	<string>CruLynk monitors your location while clocked in so you are automatically clocked out if you leave your work site, even when the app is in the background.</string>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>CruLynk needs your location to verify you're at work and for clock-in.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>CruLynk needs your location to verify you're at work and for clock-in.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>We need camera access so you can take a profile photo.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>We need access to your photo library to upload ID documents.</string>
+	<string>We need access to your photo library to upload ID documents.</string>	
 	<key>RCTNewArchEnabled</key>
 	<true/>
 	<key>UIAppFonts</key>

@@ -1,6 +1,9 @@
 import { API_BASE_URL } from '../config/api';
+import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 import { tryParseApiJson } from '../utils/parseApiJson';
 import type { UserProfileSnapshot } from '../types/userProfile';
+import { parseStoredWeeklyAvailability } from '../utils/employeeAvailability';
+import { parseTradingHours } from '../utils/tradingHours';
 import { getAuthToken, getLastCompanySlug } from './authSessionStorage';
 import { loadAccountProfile, saveAccountProfile } from './accountProfileStorage';
 import { notifyAssignmentChange } from './assignmentEvents';
@@ -270,17 +273,31 @@ function firstAssignedShiftFromRow(row: Record<string, unknown>): Record<string,
 function parseWeeklyAvailabilityJson(
   v: unknown,
 ): UserProfileSnapshot['weeklyAvailabilityJson'] {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
-  const out: Record<string, string[]> = {};
-  for (const [key, value] of Object.entries(v as Record<string, unknown>)) {
-    if (Array.isArray(value)) {
-      const slots = value
-        .map((item) => (typeof item === 'string' ? item.trim() : ''))
-        .filter((item) => item !== '');
-      if (slots.length) out[key] = slots;
-    }
+  return parseStoredWeeklyAvailability(v);
+}
+
+function parseDocumentRenewals(value: unknown): UserProfileSnapshot['documentRenewals'] {
+  if (!Array.isArray(value)) return undefined;
+  const items: NonNullable<UserProfileSnapshot['documentRenewals']> = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const row = entry as Record<string, unknown>;
+    const key = pickString(row, 'key');
+    const label = pickString(row, 'label');
+    const expiry = pickString(row, 'expiry');
+    const daysRaw = row.days_until ?? row.daysUntil;
+    const days = typeof daysRaw === 'number' ? daysRaw : Number(daysRaw);
+    const status = pickString(row, 'status');
+    if (!key || !label || !expiry || !Number.isFinite(days)) continue;
+    items.push({
+      key,
+      label,
+      expiry,
+      daysUntil: days,
+      status: status === 'expired' ? 'expired' : 'expiring',
+    });
   }
-  return Object.keys(out).length ? out : undefined;
+  return items;
 }
 
 function extractRow(parsed: unknown): Record<string, unknown> | null {
@@ -402,11 +419,13 @@ export function mapMePayloadToUserProfile(
       'shift_end',
       'assignedShiftEndTime',
     ) ?? pickString(assignmentShift ?? {}, 'end_time'),
+    assignedWorkLocationId:
+      pickString(row, 'assigned_work_location_id', 'assignedWorkLocationId') ??
+      pickString(assignmentLocation ?? {}, 'id'),
     assignedWorkLocationName: pickString(
       row,
       'assigned_work_location_name',
       'work_location_name',
-      'work_location',
       'assignedWorkLocationName',
     ) ?? pickString(assignmentLocation ?? {}, 'name'),
     assignedWorkLocationAddress: pickString(
@@ -416,12 +435,13 @@ export function mapMePayloadToUserProfile(
       'work_address',
       'assignedWorkLocationAddress',
     ) ?? pickString(assignmentLocation ?? {}, 'address'),
+    // Prefer explicit assignment keys — never read root `latitude`/`longitude`, which can
+    // collide with unrelated payload fields and leave the site label out of sync with the map.
     assignedWorkLocationLat: pickString(
       row,
       'assigned_work_location_lat',
       'work_location_lat',
       'work_location_latitude',
-      'latitude',
       'assignedWorkLocationLat',
     ) ?? pickString(assignmentLocation ?? {}, 'latitude', 'lat', 'work_location_lat'),
     assignedWorkLocationLng: pickString(
@@ -429,7 +449,6 @@ export function mapMePayloadToUserProfile(
       'assigned_work_location_lng',
       'work_location_lng',
       'work_location_longitude',
-      'longitude',
       'assignedWorkLocationLng',
     ) ?? pickString(assignmentLocation ?? {}, 'longitude', 'lng', 'lon', 'work_location_lng'),
     assignedDepartmentCode:
@@ -442,6 +461,14 @@ export function mapMePayloadToUserProfile(
     assignedWorkLocationNotes:
       pickString(row, 'assigned_work_location_notes', 'work_location_notes') ??
       pickString(assignmentLocation ?? {}, 'notes'),
+    assignedWorkLocationTradingHours: parseTradingHours(
+      row.assigned_work_location_trading_hours ??
+        row.work_location_trading_hours ??
+        assignmentLocation?.trading_hours,
+    ),
+    assignedWorkLocationSiteInformation:
+      pickString(row, 'assigned_work_location_site_information', 'work_location_site_information') ??
+      pickString(assignmentLocation ?? {}, 'site_information'),
     assignmentNotes:
       pickString(row, 'assignment_notes', 'assigned_assignment_notes') ?? pickString(assignment ?? {}, 'notes'),
     employmentStatus: pickString(row, 'employment_status', 'employmentStatus'),
@@ -467,6 +494,8 @@ export function mapMePayloadToUserProfile(
     visaStatus: pickString(row, 'visa_status', 'visaStatus'),
     unrestrictedWorkRights: pickString(row, 'unrestricted_work_rights', 'unrestrictedWorkRights'),
     visaExpiry: pickString(row, 'visa_expiry', 'visaExpiry'),
+    visaDocumentUploaded: asYesNoUploaded(row.visa_document_uploaded ?? row.visaDocumentUploaded),
+    resumeUploaded: asYesNoUploaded(row.resume_uploaded ?? row.resumeUploaded),
     hoursPerWeek: pickString(row, 'hours_per_week', 'hoursPerWeek'),
     weeklyAvailabilitySummary: pickString(
       row,
@@ -491,6 +520,10 @@ export function mapMePayloadToUserProfile(
     modeOfTransport: pickString(row, 'mode_of_transport', 'modeOfTransport'),
     vehicleRegistration: pickString(row, 'vehicle_registration', 'vehicleRegistration'),
     vehicleExpiry: pickString(row, 'vehicle_expiry', 'vehicleExpiry'),
+    documentRenewals:
+      Array.isArray(row.document_renewals) || Array.isArray(row.documentRenewals)
+        ? (parseDocumentRenewals(row.document_renewals ?? row.documentRenewals) ?? [])
+        : undefined,
     vehicleInsuranceUploaded: asYesNoUploaded(
       row.vehicle_insurance_uploaded ?? row.vehicleInsuranceUploaded,
     ),
@@ -526,14 +559,18 @@ export async function fetchAuthenticatedAccountProfile(): Promise<FetchAccountPr
 
   let res: Response;
   try {
-    res = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${token}`,
-        'X-Company-Slug': slug,
+    res = await fetchWithTimeout(
+      url,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+          'X-Company-Slug': slug,
+        },
       },
-    });
+      { timeoutMs: 15_000, retries: 0 },
+    );
   } catch {
     return {
       ok: false,
@@ -565,43 +602,69 @@ export async function fetchAuthenticatedAccountProfile(): Promise<FetchAccountPr
 
 /**
  * Fetches `/api/v1/me` and merges into local AsyncStorage (no passwords). Used after a successful pull.
+ * Concurrent callers share one in-flight request so geofence/tabs don't stampede `/me`.
  */
+let profileRefreshInFlight: Promise<FetchAccountProfileResult> | null = null;
+
 export async function refreshAndCacheAccountProfileFromApi(): Promise<FetchAccountProfileResult> {
-  const result = await fetchAuthenticatedAccountProfile();
-  if (!result.ok) {
+  if (profileRefreshInFlight) {
+    return profileRefreshInFlight;
+  }
+
+  profileRefreshInFlight = (async (): Promise<FetchAccountProfileResult> => {
+    const result = await fetchAuthenticatedAccountProfile();
+    if (!result.ok) {
+      return result;
+    }
+    try {
+      const existing = await loadAccountProfile();
+      const apiPhoto = result.profile.profilePhotoUrl;
+      const hasServerPhoto = typeof apiPhoto === 'string' && apiPhoto.trim() !== '';
+
+      // Strip any previously cached work-location fields first so a missing/changed site
+      // cannot leave the old name on screen after refresh.
+      const {
+        assignedWorkLocationId: _oldLocId,
+        assignedWorkLocationName: _oldLocName,
+        assignedWorkLocationAddress: _oldLocAddress,
+        assignedWorkLocationLat: _oldLocLat,
+        assignedWorkLocationLng: _oldLocLng,
+        assignedWorkLocationNotes: _oldLocNotes,
+        assignedWorkLocationTradingHours: _oldLocHours,
+        assignedWorkLocationSiteInformation: _oldLocSiteInfo,
+        ...existingWithoutLocation
+      } = existing;
+
+      const merged: UserProfileSnapshot = {
+        ...existingWithoutLocation,
+        ...Object.fromEntries(
+          Object.entries(result.profile).filter(([, value]) => value !== undefined),
+        ),
+        companySlug: result.profile.companySlug ?? existing.companySlug,
+        registrationCompanySlug:
+          result.profile.registrationCompanySlug ?? existing.registrationCompanySlug,
+        profilePhotoUrl: hasServerPhoto ? apiPhoto.trim() : existing.profilePhotoUrl,
+        profilePhotoLocalUri: hasServerPhoto ? null : existing.profilePhotoLocalUri,
+        assignedWorkLocationId: result.profile.assignedWorkLocationId ?? null,
+        assignedWorkLocationName: result.profile.assignedWorkLocationName ?? null,
+        assignedWorkLocationAddress: result.profile.assignedWorkLocationAddress ?? null,
+        assignedWorkLocationLat: result.profile.assignedWorkLocationLat ?? null,
+        assignedWorkLocationLng: result.profile.assignedWorkLocationLng ?? null,
+        assignedWorkLocationNotes: result.profile.assignedWorkLocationNotes ?? null,
+        assignedWorkLocationTradingHours: result.profile.assignedWorkLocationTradingHours ?? null,
+        assignedWorkLocationSiteInformation: result.profile.assignedWorkLocationSiteInformation ?? null,
+      };
+      const { password: _p, password_confirmation: _c, ...safe } = merged;
+      await saveAccountProfile(safe);
+      notifyAssignmentChange({ profile: safe, source: 'refresh' });
+      return { ...result, profile: safe };
+    } catch {
+      /* cache is best-effort */
+    }
     return result;
-  }
-  try {
-    const existing = await loadAccountProfile();
-    const apiPhoto = result.profile.profilePhotoUrl;
-    const hasServerPhoto = typeof apiPhoto === 'string' && apiPhoto.trim() !== '';
-    // Don't let undefined API fields wipe previously known assignment coords/name.
-    const merged: UserProfileSnapshot = {
-      ...existing,
-      ...Object.fromEntries(
-        Object.entries(result.profile).filter(([, value]) => value !== undefined),
-      ),
-      companySlug: result.profile.companySlug ?? existing.companySlug,
-      registrationCompanySlug:
-        result.profile.registrationCompanySlug ?? existing.registrationCompanySlug,
-      profilePhotoUrl: hasServerPhoto ? apiPhoto.trim() : existing.profilePhotoUrl,
-      profilePhotoLocalUri: hasServerPhoto ? null : existing.profilePhotoLocalUri,
-      // If the server sent a new location name/coords, keep them; otherwise preserve cache.
-      assignedWorkLocationName:
-        result.profile.assignedWorkLocationName ?? existing.assignedWorkLocationName,
-      assignedWorkLocationAddress:
-        result.profile.assignedWorkLocationAddress ?? existing.assignedWorkLocationAddress,
-      assignedWorkLocationLat:
-        result.profile.assignedWorkLocationLat ?? existing.assignedWorkLocationLat,
-      assignedWorkLocationLng:
-        result.profile.assignedWorkLocationLng ?? existing.assignedWorkLocationLng,
-    };
-    const { password: _p, password_confirmation: _c, ...safe } = merged;
-    await saveAccountProfile(safe);
-    notifyAssignmentChange({ profile: safe, source: 'refresh' });
-    return { ...result, profile: safe };
-  } catch {
-    /* cache is best-effort */
-  }
-  return result;
+  })().finally(() => {
+    profileRefreshInFlight = null;
+  });
+
+  return profileRefreshInFlight;
 }

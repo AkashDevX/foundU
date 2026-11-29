@@ -19,10 +19,15 @@ import {
   stopNativeLocationMonitoring,
 } from '../services/locationMonitorNative';
 import {
+  acknowledgeIdleAlert,
   fetchTimeClockStatus,
   postAutoClockOut,
+  postLocationPing,
+  activeShiftWorkLocation,
   resolveGeofenceRadiusM,
   resolveGeofenceSiteCoords,
+  workLocationCoords,
+  type IdleAlertPayload,
   type TimeClockStatus,
 } from '../services/timeClockApi';
 import { notifyTimeClockChange, subscribeTimeClockChange } from '../services/timeClockEvents';
@@ -32,6 +37,20 @@ import {
   isOutsideGeofence,
   type LatLng,
 } from '../utils/geofence';
+import {
+  isLocallyIdle,
+  LOCATION_PING_MIN_INTERVAL_MS,
+  pruneSamples,
+  sampleFromCoords,
+  type LocationSamplePoint,
+} from '../utils/locationTracking';
+
+/** How often we re-hit `/me` for assignment coords (time-clock already covers punch state). */
+const PROFILE_REFRESH_INTERVAL_MS = 60_000;
+/** Server resync for clock-in/out changes — GPS watch handles exit checks locally. */
+const CLOCK_RESYNC_INTERVAL_MS = 45_000;
+
+let lastProfileRefreshAt = 0;
 
 function assignedCoordsFromProfile(profile: Awaited<ReturnType<typeof loadAccountProfile>>): LatLng | null {
   const lat = Number(profile?.assignedWorkLocationLat);
@@ -40,14 +59,23 @@ function assignedCoordsFromProfile(profile: Awaited<ReturnType<typeof loadAccoun
   return { lat, lng };
 }
 
-async function loadFreshAssignedCoords(): Promise<LatLng | null> {
-  try {
-    const api = await refreshAndCacheAccountProfileFromApi();
-    if (api.ok) {
-      return assignedCoordsFromProfile(api.profile);
+/**
+ * Prefer local assignment coords; refresh `/me` at most once per minute.
+ * Hitting `/me` on every 10s resync starved other tab APIs on `artisan serve`.
+ */
+async function loadAssignedCoords(opts?: { forceProfileRefresh?: boolean }): Promise<LatLng | null> {
+  const force = opts?.forceProfileRefresh === true;
+  const due = force || Date.now() - lastProfileRefreshAt >= PROFILE_REFRESH_INTERVAL_MS;
+  if (due) {
+    lastProfileRefreshAt = Date.now();
+    try {
+      const api = await refreshAndCacheAccountProfileFromApi();
+      if (api.ok) {
+        return assignedCoordsFromProfile(api.profile);
+      }
+    } catch {
+      /* fall through to local cache */
     }
-  } catch {
-    /* fall through to local cache */
   }
   return assignedCoordsFromProfile(await loadAccountProfile());
 }
@@ -56,7 +84,13 @@ function siteCoordsForMonitoring(
   timeClock: TimeClockStatus,
   assigned: LatLng | null,
 ): LatLng | null {
-  return resolveGeofenceSiteCoords(assigned, timeClock.open_session);
+  const shiftSite = workLocationCoords(
+    activeShiftWorkLocation(timeClock.scheduled_shifts) ?? timeClock.work_location,
+  );
+  if ((timeClock.scheduled_shifts?.length ?? 0) > 0) {
+    return shiftSite;
+  }
+  return resolveGeofenceSiteCoords(shiftSite ?? assigned, timeClock.open_session);
 }
 
 /**
@@ -68,9 +102,22 @@ export function GeofenceAutoClockOutMonitor() {
     title: string;
     message: string;
   } | null>(null);
+  const [idleAlert, setIdleAlert] = useState<{
+    title: string;
+    message: string;
+    alertId: number | null;
+  } | null>(null);
 
   const monitoringRef = useRef(false);
   const autoClockOutInFlightRef = useRef(false);
+  const handleAutoClockOutSuccessRef = useRef<
+    ((timeClock: TimeClockStatus, message: string) => Promise<void>) | null
+  >(null);
+  const pingInFlightRef = useRef(false);
+  const lastPingAtRef = useRef(0);
+  const localSamplesRef = useRef<LocationSamplePoint[]>([]);
+  const shownIdleAlertIdsRef = useRef<Set<number>>(new Set());
+  const localIdleShownRef = useRef(false);
   const watchIdRef = useRef<number | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const clockStateRef = useRef<{
@@ -86,6 +133,34 @@ export function GeofenceAutoClockOutMonitor() {
   const showAutoClockOutAlert = useCallback((title: string, message: string) => {
     setAutoClockOutAlert({ title, message });
   }, []);
+
+  const showIdleMovementAlert = useCallback((message: string, alertId: number | null) => {
+    if (alertId != null) {
+      if (shownIdleAlertIdsRef.current.has(alertId)) return;
+      shownIdleAlertIdsRef.current.add(alertId);
+    } else if (localIdleShownRef.current) {
+      return;
+    } else {
+      localIdleShownRef.current = true;
+    }
+    setIdleAlert({
+      title: 'Little movement detected',
+      message,
+      alertId,
+    });
+  }, []);
+
+  const dismissIdleAlert = useCallback(async () => {
+    const current = idleAlert;
+    setIdleAlert(null);
+    if (current?.alertId != null) {
+      try {
+        await acknowledgeIdleAlert(current.alertId);
+      } catch {
+        /* non-blocking */
+      }
+    }
+  }, [idleAlert]);
 
   const loadPendingAlert = useCallback(async () => {
     const pending = await consumePendingAutoClockOutAlert();
@@ -104,8 +179,68 @@ export function GeofenceAutoClockOutMonitor() {
       pollTimerRef.current = null;
     }
     monitoringRef.current = false;
+    localSamplesRef.current = [];
+    localIdleShownRef.current = false;
     void stopNativeLocationMonitoring();
   }, []);
+
+  const trackLocationSample = useCallback(
+    async (lat: number, lng: number, accuracyMeters: number | null) => {
+      if (!clockStateRef.current.isClockedIn) return;
+
+      const now = Date.now();
+      localSamplesRef.current = pruneSamples([
+        ...localSamplesRef.current,
+        sampleFromCoords(lat, lng, accuracyMeters, now),
+      ], now);
+
+      const local = isLocallyIdle(localSamplesRef.current, now);
+      if (local.idle) {
+        showIdleMovementAlert(
+          `Little movement detected for about ${local.idleMinutes} minutes. Please confirm you are still working.`,
+          null,
+        );
+      } else {
+        localIdleShownRef.current = false;
+      }
+
+      if (pingInFlightRef.current || now - lastPingAtRef.current < LOCATION_PING_MIN_INTERVAL_MS) {
+        return;
+      }
+
+      pingInFlightRef.current = true;
+      lastPingAtRef.current = now;
+      try {
+        const result = await postLocationPing({
+          latitude: lat,
+          longitude: lng,
+          accuracy_meters: accuracyMeters,
+        });
+        if (!result.ok) {
+          if (result.code === 'not_clocked_in') {
+            clockStateRef.current.isClockedIn = false;
+            clearWatch();
+          }
+          return;
+        }
+        if (result.auto_clocked_out && result.time_clock) {
+          clockStateRef.current.isClockedIn = false;
+          await handleAutoClockOutSuccessRef.current?.(
+            result.time_clock,
+            result.message,
+          );
+          return;
+        }
+        if (result.idle_alert) {
+          const alert: IdleAlertPayload = result.idle_alert;
+          showIdleMovementAlert(alert.message, alert.id);
+        }
+      } finally {
+        pingInFlightRef.current = false;
+      }
+    },
+    [clearWatch, showIdleMovementAlert],
+  );
 
   const handleAutoClockOutSuccess = useCallback(
     async (timeClock: TimeClockStatus, message: string) => {
@@ -132,6 +267,7 @@ export function GeofenceAutoClockOutMonitor() {
     },
     [clearWatch, showAutoClockOutAlert],
   );
+  handleAutoClockOutSuccessRef.current = handleAutoClockOutSuccess;
 
   const handlePositionSample = useCallback(
     async (lat: number, lng: number, accuracyMeters: number | null) => {
@@ -139,6 +275,9 @@ export function GeofenceAutoClockOutMonitor() {
       if (!isClockedIn || !siteCoords || autoClockOutInFlightRef.current) {
         return;
       }
+
+      // Mid-shift tracking (ping + idle) — does not affect leave-site auto clock-out.
+      void trackLocationSample(lat, lng, accuracyMeters);
 
       // Same rule as Dashboard "Out of range" badge.
       if (!isOutsideGeofence({ lat, lng }, siteCoords, radiusM, accuracyMeters)) {
@@ -166,7 +305,7 @@ export function GeofenceAutoClockOutMonitor() {
         autoClockOutInFlightRef.current = false;
       }
     },
-    [clearWatch, handleAutoClockOutSuccess],
+    [clearWatch, handleAutoClockOutSuccess, trackLocationSample],
   );
 
   const readCurrentPosition = useCallback(async () => {
@@ -188,10 +327,12 @@ export function GeofenceAutoClockOutMonitor() {
   }, []);
 
   const applyClockState = useCallback((timeClock: TimeClockStatus, siteCoords: LatLng) => {
+    const site = activeShiftWorkLocation(timeClock.scheduled_shifts) ?? timeClock.work_location;
+    const siteRadius = site?.geofence_radius_meters;
     clockStateRef.current = {
       isClockedIn: true,
       siteCoords,
-      radiusM: resolveGeofenceRadiusM(timeClock),
+      radiusM: siteRadius != null && siteRadius > 0 ? siteRadius : resolveGeofenceRadiusM(timeClock),
     };
   }, []);
 
@@ -212,8 +353,12 @@ export function GeofenceAutoClockOutMonitor() {
   }, [handlePositionSample, readCurrentPosition]);
 
   const beginLocationWatch = useCallback(
-    async (timeClock: TimeClockStatus, siteCoords: LatLng) => {
+    async (timeClock: TimeClockStatus, siteCoords: LatLng, canBackground: boolean) => {
       applyClockState(timeClock, siteCoords);
+
+      if (canBackground) {
+        await startNativeLocationMonitoring();
+      }
 
       if (monitoringRef.current) {
         await evaluateAgainstCurrentSite();
@@ -221,7 +366,6 @@ export function GeofenceAutoClockOutMonitor() {
       }
 
       monitoringRef.current = true;
-      await startNativeLocationMonitoring();
       await evaluateAgainstCurrentSite();
 
       if (!clockStateRef.current.isClockedIn) {
@@ -269,25 +413,11 @@ export function GeofenceAutoClockOutMonitor() {
         return;
       }
 
-      if (monitoringRef.current || !canBackground) {
-        // Update site + evaluate now (covers reassignment while Dashboard shows Out of range).
-        await evaluateAgainstCurrentSite();
-        if (!canBackground) {
-          return;
-        }
-        if (monitoringRef.current) {
-          return;
-        }
-      }
-
-      await beginLocationWatch(timeClock, siteCoords);
+      // Foreground permission is enough to watch while the app is open.
+      // Background permission only adds the persistent location service.
+      await beginLocationWatch(timeClock, siteCoords, canBackground);
     },
-    [
-      applyClockState,
-      beginLocationWatch,
-      clearWatch,
-      evaluateAgainstCurrentSite,
-    ],
+    [applyClockState, beginLocationWatch, clearWatch],
   );
 
   const syncClockState = useCallback(async () => {
@@ -300,7 +430,7 @@ export function GeofenceAutoClockOutMonitor() {
 
     const [clockResult, assigned] = await Promise.all([
       fetchTimeClockStatus(),
-      loadFreshAssignedCoords(),
+      loadAssignedCoords(),
     ]);
 
     if (!clockResult.ok) {
@@ -326,7 +456,7 @@ export function GeofenceAutoClockOutMonitor() {
     const unsubscribeClock = subscribeTimeClockChange((event) => {
       if (event.timeClock.is_clocked_in) {
         void (async () => {
-          const assigned = await loadFreshAssignedCoords();
+          const assigned = await loadAssignedCoords({ forceProfileRefresh: true });
           const siteCoords = siteCoordsForMonitoring(event.timeClock, assigned);
           if (siteCoords) {
             await startMonitoring(event.timeClock, siteCoords);
@@ -339,13 +469,11 @@ export function GeofenceAutoClockOutMonitor() {
       clearWatch();
     });
 
-    // Assignment reassigned mid-shift — pick up new site and clock out if now outside.
-    const unsubscribeAssignment = subscribeAssignmentChange((event) => {
+    // Assignment reassigned mid-shift — re-read the open shift's site.
+    // Profile pins are not used while a scheduled shift has its own location.
+    const unsubscribeAssignment = subscribeAssignmentChange(() => {
       if (!clockStateRef.current.isClockedIn) return;
-      const assigned = assignedCoordsFromProfile(event.profile);
-      if (!assigned) return;
-      clockStateRef.current.siteCoords = assigned;
-      void evaluateAgainstCurrentSite();
+      void syncClockState();
     });
 
     const onAppStateChange = (state: AppStateStatus) => {
@@ -358,7 +486,7 @@ export function GeofenceAutoClockOutMonitor() {
     const subscription = AppState.addEventListener('change', onAppStateChange);
     const resyncTimer = setInterval(() => {
       void syncClockState();
-    }, GEOFENCE_POLL_INTERVAL_MS);
+    }, CLOCK_RESYNC_INTERVAL_MS);
 
     return () => {
       unsubscribeClock();
@@ -376,16 +504,29 @@ export function GeofenceAutoClockOutMonitor() {
   ]);
 
   return (
-    <SweetAlert
-      visible={autoClockOutAlert !== null}
-      title={autoClockOutAlert?.title ?? ''}
-      message={autoClockOutAlert?.message ?? ''}
-      confirmText="OK"
-      cancelText="Cancel"
-      hideCancel
-      variant="warning"
-      onClose={() => setAutoClockOutAlert(null)}
-      onConfirm={() => setAutoClockOutAlert(null)}
-    />
+    <>
+      <SweetAlert
+        visible={autoClockOutAlert !== null}
+        title={autoClockOutAlert?.title ?? ''}
+        message={autoClockOutAlert?.message ?? ''}
+        confirmText="OK"
+        cancelText="Cancel"
+        hideCancel
+        variant="warning"
+        onClose={() => setAutoClockOutAlert(null)}
+        onConfirm={() => setAutoClockOutAlert(null)}
+      />
+      <SweetAlert
+        visible={idleAlert !== null && autoClockOutAlert === null}
+        title={idleAlert?.title ?? ''}
+        message={idleAlert?.message ?? ''}
+        confirmText="I'm still working"
+        cancelText="Cancel"
+        hideCancel
+        variant="info"
+        onClose={() => void dismissIdleAlert()}
+        onConfirm={() => void dismissIdleAlert()}
+      />
+    </>
   );
 }
