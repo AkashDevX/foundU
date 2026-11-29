@@ -4,9 +4,10 @@ import {
   Modal,
   Pressable,
   ScrollView,
+  StyleSheet,
   Text,
   TouchableOpacity,
-  TouchableWithoutFeedback,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import Feather from 'react-native-vector-icons/Feather';
@@ -24,6 +25,8 @@ interface TermsAndConditionsModalProps {
   companySlug: string | null;
   /** Optional display name for the selected company. */
   companyName?: string | null;
+  /** When set, shows Accept so the wizard can require terms per organisation. */
+  onAccept?: () => void;
 }
 
 export function TermsAndConditionsModal({
@@ -31,8 +34,11 @@ export function TermsAndConditionsModal({
   onClose,
   companySlug,
   companyName = null,
+  onAccept,
 }: TermsAndConditionsModalProps) {
   const styles = createAccountScreenStyles;
+  const { height: windowHeight } = useWindowDimensions();
+  const cardHeight = Math.round(windowHeight * 0.86);
   const [loading, setLoading] = useState(false);
   const [payload, setPayload] = useState<TermsAndConditionsPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -82,9 +88,9 @@ export function TermsAndConditionsModal({
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable style={styles.termsModalOverlay} onPress={onClose}>
-        <TouchableWithoutFeedback>
-          <View style={styles.termsModalCard}>
+      <View style={styles.termsModalOverlay}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="Close terms" />
+        <View style={[styles.termsModalCard, { height: cardHeight, maxHeight: cardHeight }]}>
             <View style={styles.termsModalHeader}>
               <View style={styles.termsModalIconWrap}>
                 <Feather name="file-text" size={28} color="#0056D2" />
@@ -102,6 +108,7 @@ export function TermsAndConditionsModal({
               style={styles.termsModalScroll}
               contentContainerStyle={styles.termsModalScrollContent}
               showsVerticalScrollIndicator
+              nestedScrollEnabled
             >
               {loading ? (
                 <View style={{ paddingVertical: 28, alignItems: 'center' }}>
@@ -122,12 +129,36 @@ export function TermsAndConditionsModal({
               )}
             </ScrollView>
 
-            <TouchableOpacity style={styles.termsModalCloseBtn} onPress={onClose} activeOpacity={0.85}>
-              <Text style={styles.termsModalCloseBtnText}>Close</Text>
-            </TouchableOpacity>
-          </View>
-        </TouchableWithoutFeedback>
-      </Pressable>
+            {onAccept ? (
+              <View style={styles.termsModalActions}>
+                <TouchableOpacity style={styles.termsModalSecondaryBtn} onPress={onClose} activeOpacity={0.85}>
+                  <Text style={styles.termsModalSecondaryBtnText}>Close</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.termsModalAcceptBtn,
+                    (loading || !!loadError) && styles.termsModalAcceptBtnDisabled,
+                  ]}
+                  onPress={() => {
+                    if (loading || loadError) {
+                      return;
+                    }
+                    onAccept();
+                    onClose();
+                  }}
+                  activeOpacity={0.85}
+                  disabled={loading || !!loadError}
+                >
+                  <Text style={styles.termsModalCloseBtnText}>Accept</Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <TouchableOpacity style={styles.termsModalCloseBtn} onPress={onClose} activeOpacity={0.85}>
+                <Text style={styles.termsModalCloseBtnText}>Close</Text>
+              </TouchableOpacity>
+            )}
+        </View>
+      </View>
     </Modal>
   );
 }

@@ -21,6 +21,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
 import Feather from 'react-native-vector-icons/Feather';
 import { useLogoutSweetAlert } from '../../context/LogoutSweetAlertContext';
+import { MainTabHeaderRight } from '../../components/HeaderIncidentReportButton';
 import { dashboardStyles } from '../../styles/styles';
 import { floatingTabBarClearance } from '../../navigation/floatingTabBarMetrics';
 import { colors, fontFamily, spacing } from '../../theme/theme';
@@ -40,6 +41,11 @@ import {
   submitTimeOffRequest,
   type TimeOffRequestItem,
 } from '../../services/timeOffApi';
+import {
+  fetchAvailableShifts,
+  requestAvailableShift,
+  type AvailableShiftItem,
+} from '../../services/availableShiftsApi';
 import type { UserProfileSnapshot } from '../../types/userProfile';
 import { ProfilePhotoAvatar } from '../../components/ProfilePhotoAvatar';
 import { SweetAlert } from '../../components/SweetAlert';
@@ -48,8 +54,10 @@ import {
   formatTimeHm,
   isPastWeek,
 } from '../../utils/weeklySchedule';
+import { appTodayLocalDate, todayIsoInAppTimezone } from '../../utils/formatDateTime';
+import { tradingHoursOnDate, type TradingHoursByDay } from '../../utils/tradingHours';
 
-type TabType = 'Upcoming' | 'Time off';
+type TabType = 'Upcoming' | 'Time off' | 'Available';
 
 function departmentLine(profile: UserProfileSnapshot): string {
   const name = profile.assignedDepartment?.trim();
@@ -152,7 +160,30 @@ function ShiftInfoRow({
   );
 }
 
-function NotesSection({ title, body }: { title: string; body: string | undefined }) {
+function LocationDetails({
+  tradingHours,
+  date,
+  siteInformation,
+  notes,
+}: {
+  tradingHours?: TradingHoursByDay | null;
+  date: string;
+  siteInformation?: string | null;
+  notes?: string | null;
+}) {
+  const trading = tradingHoursOnDate(tradingHours, date);
+  return (
+    <>
+      {trading ? (
+        <NotesSection title={`Trading hours · ${trading.dateLabel}`} body={trading.hoursLabel} />
+      ) : null}
+      <NotesSection title="Relevant site information" body={siteInformation} />
+      <NotesSection title="Instructions" body={notes} />
+    </>
+  );
+}
+
+function NotesSection({ title, body }: { title: string; body: string | null | undefined }) {
   if (!body || body.trim() === '') return null;
   return (
     <View style={s.notesSection}>
@@ -241,12 +272,12 @@ function BreaksAndNotesCard({ profile }: { profile: UserProfileSnapshot }) {
 
       <NotesSection title="From your employer" body={profile.assignmentNotes} />
       <NotesSection title="Shift notes" body={profile.assignedShiftNotes} />
-      <NotesSection title="Site notes" body={profile.assignedWorkLocationNotes} />
+      <NotesSection title="Instructions" body={profile.assignedWorkLocationNotes} />
     </View>
   );
 }
 
-function ScheduleEntryCard({ entry }: { entry: ScheduleDayEntry }) {
+function ScheduleEntryCard({ entry, date }: { entry: ScheduleDayEntry; date: string }) {
   const isTimeOff = entry.type === 'time_off';
   const isSuggestion = entry.is_suggestion;
 
@@ -269,7 +300,18 @@ function ScheduleEntryCard({ entry }: { entry: ScheduleDayEntry }) {
       <Text style={s.scheduleEntryTitle}>{isTimeOff ? 'Day off' : entry.title || entry.subtitle}</Text>
       {!isTimeOff && entry.subtitle ? <Text style={s.scheduleEntrySubtitle}>{entry.subtitle}</Text> : null}
       {entry.meta ? <Text style={s.scheduleEntryMeta}>{entry.meta}</Text> : null}
+      {!isTimeOff && entry.work_location?.address ? (
+        <Text style={s.scheduleEntryMeta}>{entry.work_location.address}</Text>
+      ) : null}
       {entry.notes ? <Text style={s.scheduleEntryNotes}>{entry.notes}</Text> : null}
+      {!isTimeOff ? (
+        <LocationDetails
+          tradingHours={entry.work_location?.trading_hours}
+          date={date}
+          siteInformation={entry.work_location?.site_information}
+          notes={entry.work_location?.notes}
+        />
+      ) : null}
       {isSuggestion ? (
         <View style={s.suggestionBadge}>
           <Text style={s.suggestionBadgeText}>FROM ASSIGNMENT</Text>
@@ -308,7 +350,7 @@ function ScheduleDayRow({
           <Text style={s.scheduleDayEmpty}>No shift scheduled</Text>
         ) : (
           entries.map((entry, index) => (
-            <ScheduleEntryCard key={`${day.date}-${entry.id ?? index}`} entry={entry} />
+            <ScheduleEntryCard key={`${day.date}-${entry.id ?? index}`} entry={entry} date={day.date} />
           ))
         )}
       </View>
@@ -377,10 +419,15 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
   const [timeOffRequests, setTimeOffRequests] = useState<TimeOffRequestItem[]>([]);
   const [timeOffLoading, setTimeOffLoading] = useState(false);
   const [showRequestForm, setShowRequestForm] = useState(false);
-  const [requestDate, setRequestDate] = useState<Date>(() => new Date());
+  const [requestDate, setRequestDate] = useState<Date>(() => appTodayLocalDate());
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [requestReason, setRequestReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [availableShifts, setAvailableShifts] = useState<AvailableShiftItem[]>([]);
+  const [availableLoading, setAvailableLoading] = useState(false);
+  const [requestingShiftId, setRequestingShiftId] = useState<number | null>(null);
+  const [availableNote, setAvailableNote] = useState('');
+  const [availableSubmitting, setAvailableSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{
     title: string;
     message: string;
@@ -429,6 +476,20 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
     setTimeOffLoading(false);
   }, []);
 
+  const loadAvailableShifts = useCallback(async () => {
+    const signedIn = await getSessionAuthenticated();
+    if (!signedIn) {
+      setAvailableShifts([]);
+      return;
+    }
+    setAvailableLoading(true);
+    const result = await fetchAvailableShifts();
+    if (result.ok) {
+      setAvailableShifts(result.shifts);
+    }
+    setAvailableLoading(false);
+  }, []);
+
   const refreshAll = useCallback(
     async (week: string) => {
       const local = await loadAccountProfile();
@@ -439,8 +500,9 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
       if (api.ok) setProfile(api.profile);
       await loadSchedule(week);
       await loadTimeOffRequests();
+      await loadAvailableShifts();
     },
-    [loadSchedule, loadTimeOffRequests],
+    [loadSchedule, loadTimeOffRequests, loadAvailableShifts],
   );
 
   const submitRequest = useCallback(async () => {
@@ -454,13 +516,34 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
     if (result.ok) {
       setShowRequestForm(false);
       setRequestReason('');
-      setRequestDate(new Date());
+      setRequestDate(appTodayLocalDate());
       setFeedback({ title: 'Request sent', message: result.message, variant: 'success' });
       await loadTimeOffRequests();
     } else {
       setFeedback({ title: 'Could not submit', message: result.message, variant: 'error' });
     }
   }, [submitting, requestDate, requestReason, loadTimeOffRequests]);
+
+  const submitAvailableRequest = useCallback(async () => {
+    if (availableSubmitting || requestingShiftId == null) return;
+    const note = availableNote.trim();
+    if (note === '') {
+      setFeedback({ title: 'Add a note', message: 'Tell your manager why you want this shift.', variant: 'info' });
+      return;
+    }
+    setAvailableSubmitting(true);
+    const result = await requestAvailableShift(requestingShiftId, note);
+    setAvailableSubmitting(false);
+    if (result.ok) {
+      setRequestingShiftId(null);
+      setAvailableNote('');
+      setFeedback({ title: 'Request sent', message: result.message, variant: 'success' });
+      await loadAvailableShifts();
+    } else {
+      setFeedback({ title: 'Could not request shift', message: result.message, variant: 'error' });
+      await loadAvailableShifts();
+    }
+  }, [availableSubmitting, requestingShiftId, availableNote, loadAvailableShifts]);
 
   const dismissDatePicker = useCallback(() => setShowDatePicker(false), []);
 
@@ -477,7 +560,7 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
         value: requestDate,
         mode: 'date',
         display: 'calendar',
-        minimumDate: new Date(),
+        minimumDate: appTodayLocalDate(),
         onValueChange: (_event, picked) => {
           if (picked instanceof Date && !Number.isNaN(picked.getTime())) {
             setRequestDate(picked);
@@ -494,28 +577,21 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
     if (!isTabActive) return;
     let cancelled = false;
     void (async () => {
-      // Only show the full-screen gate on the first load; later revisits refresh quietly.
-      if (!screenReady) {
-        setProfileLoading(true);
-      }
-      try {
-        const local = await loadAccountProfile();
-        if (cancelled) return;
-        setProfile(local);
-        const signedIn = await getSessionAuthenticated();
-        if (!signedIn || cancelled) return;
-        const api = await refreshAndCacheAccountProfileFromApi();
-        if (cancelled) return;
-        if (api.ok) setProfile(api.profile);
-      } finally {
-        if (!cancelled) setProfileLoading(false);
-      }
+      // Local cache first so the schedule fetch is not gated behind `/me`.
+      const local = await loadAccountProfile();
+      if (cancelled) return;
+      setProfile(local);
+      setProfileLoading(false);
+
+      const signedIn = await getSessionAuthenticated();
+      if (!signedIn || cancelled) return;
+      const api = await refreshAndCacheAccountProfileFromApi();
+      if (cancelled) return;
+      if (api.ok) setProfile(api.profile);
     })();
     return () => {
       cancelled = true;
     };
-    // screenReady intentionally omitted — read as a one-shot gate for the first visit.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isTabActive]);
 
   useEffect(() => {
@@ -580,6 +656,11 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
     if (!isTabActive || activeTab !== 'Time off') return;
     void loadTimeOffRequests();
   }, [isTabActive, activeTab, loadTimeOffRequests]);
+
+  useEffect(() => {
+    if (!isTabActive || activeTab !== 'Available') return;
+    void loadAvailableShifts();
+  }, [isTabActive, activeTab, loadAvailableShifts]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -647,6 +728,16 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
         </Text>
       </View>
 
+      {schedule?.induction?.required ? (
+        <View style={s.errorCard}>
+          <Feather name="shield" size={20} color="#92400E" />
+          <Text style={s.errorText}>
+            {schedule.induction.message ||
+              'Pass mandatory induction in the Train tab before shifts can be assigned or you can clock in and out.'}
+          </Text>
+        </View>
+      ) : null}
+
       <WeekNavigator
         schedule={schedule}
         loading={scheduleLoading}
@@ -686,7 +777,9 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
           <Text style={s.emptyScheduleHintText}>
             {isPastWeek(weekStart)
               ? 'No shifts were published for this week.'
-              : 'No shifts published for this week yet. Your default assignment is shown below — your manager may still be building the roster.'}
+              : schedule?.induction?.required
+                ? 'No shifts yet. You become eligible after you pass induction, unless an administrator grants an override.'
+                : 'No shifts published for this week yet. Your default assignment is shown below — your manager may still be building the roster.'}
           </Text>
         </View>
       ) : null}
@@ -723,6 +816,11 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
         />
         <ShiftInfoRow icon="briefcase" label="Department" value={departmentLine(profile ?? {})} />
         <ShiftInfoRow icon="map-pin" label="Work site" value={workSiteLabel} />
+        <LocationDetails
+          tradingHours={profile?.assignedWorkLocationTradingHours}
+          date={todayIsoInAppTimezone()}
+          siteInformation={profile?.assignedWorkLocationSiteInformation}
+        />
 
         {workCoords ? (
           <TouchableOpacity
@@ -828,7 +926,7 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
                 value={requestDate}
                 mode="date"
                 display="inline"
-                minimumDate={new Date()}
+                minimumDate={appTodayLocalDate()}
                 onValueChange={onDateSelected}
                 onDismiss={dismissDatePicker}
               />
@@ -899,6 +997,134 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
     </>
   );
 
+  const availableBody = isPendingApproval ? (
+    <View style={s.emptyCard}>
+      <Feather name="inbox" size={36} color="#D97706" />
+      <Text style={s.emptyTitle}>Awaiting organization approval</Text>
+      <Text style={s.emptyHint}>
+        Available shifts will show here once your organization approves your account.
+      </Text>
+    </View>
+  ) : (
+    <>
+      <View style={s.scheduleHeader}>
+        <Text style={s.sectionLabel}>AVAILABLE SHIFTS</Text>
+      </View>
+      <Text style={s.timeOffIntro}>
+        These shifts are open for anyone to pick up. Send a request with a note and your admin can approve it onto your roster.
+      </Text>
+
+      {availableLoading && availableShifts.length === 0 ? (
+        <View style={s.loadingCard}>
+          <ActivityIndicator size="small" color={colors.primary} />
+          <Text style={s.loadingText}>Loading available shifts…</Text>
+        </View>
+      ) : null}
+
+      {!availableLoading && availableShifts.length === 0 ? (
+        <View style={s.emptyCard}>
+          <Feather name="calendar" size={32} color="#9CA3AF" />
+          <Text style={s.emptyTitle}>No available shifts</Text>
+          <Text style={s.emptyHint}>When a manager offers a shift, it will show up here.</Text>
+        </View>
+      ) : null}
+
+      {availableShifts.map((item) => {
+        const taken = item.state === 'assigned';
+        const pending = item.my_request?.status === 'pending';
+        const rejected = item.my_request?.status === 'rejected';
+        const expanded = requestingShiftId === item.id;
+        return (
+          <View key={item.id} style={[s.timeOffCard, taken && s.availableCardTaken]}>
+            <View style={s.timeOffCardTop}>
+              <Text style={s.timeOffCardDate}>{item.date_label || item.scheduled_date || '—'}</Text>
+              <View style={[s.timeOffBadge, { backgroundColor: taken ? '#E5E7EB' : '#DBEAFE' }]}>
+                <Text style={[s.timeOffBadgeText, { color: taken ? '#374151' : '#1D4ED8' }]}>
+                  {taken ? 'ASSIGNED' : 'AVAILABLE'}
+                </Text>
+              </View>
+            </View>
+            {item.time_range ? <Text style={s.availableTime}>{item.time_range}</Text> : null}
+            <Text style={s.availableTitle}>{item.title}</Text>
+            {item.meta ? <Text style={s.availableMeta}>{item.meta}</Text> : null}
+            {item.original_employee_name ? (
+              <Text style={s.availableMeta}>Offered from {item.original_employee_name}</Text>
+            ) : null}
+            {item.status_label ? <Text style={s.availableMeta}>{item.status_label}</Text> : null}
+            {taken && item.assignment_note ? (
+              <Text style={s.availableAssignedNote}>{item.assignment_note}</Text>
+            ) : null}
+            {!taken && pending ? (
+              <View style={[s.timeOffBadge, { backgroundColor: '#FEF3C7', marginTop: 10, alignSelf: 'flex-start' }]}>
+                <Text style={[s.timeOffBadgeText, { color: '#92400E' }]}>REQUEST PENDING</Text>
+              </View>
+            ) : null}
+            {!taken && rejected ? (
+              <Text style={s.availableMeta}>
+                Your last request was declined
+                {item.my_request?.decision_note ? `: ${item.my_request.decision_note}` : '.'}
+              </Text>
+            ) : null}
+            {!taken && item.can_request && !expanded ? (
+              <TouchableOpacity
+                style={[s.requestBtn, { marginTop: 12 }]}
+                onPress={() => {
+                  setRequestingShiftId(item.id);
+                  setAvailableNote('');
+                }}
+                activeOpacity={0.85}
+                accessibilityRole="button"
+                accessibilityLabel="Request this shift"
+              >
+                <Feather name="plus-circle" size={18} color={colors.white} />
+                <Text style={s.requestBtnText}>{rejected ? 'Request again' : 'Request this shift'}</Text>
+              </TouchableOpacity>
+            ) : null}
+            {!taken && expanded ? (
+              <View style={{ marginTop: 12 }}>
+                <Text style={s.formLabel}>NOTE FOR YOUR MANAGER</Text>
+                <TextInput
+                  style={s.reasonInput}
+                  value={availableNote}
+                  onChangeText={setAvailableNote}
+                  placeholder="e.g. I am free that day and can cover the site."
+                  placeholderTextColor="#9CA3AF"
+                  multiline
+                  maxLength={500}
+                />
+                <View style={s.formActions}>
+                  <TouchableOpacity
+                    style={s.formCancelBtn}
+                    onPress={() => {
+                      setRequestingShiftId(null);
+                      setAvailableNote('');
+                    }}
+                    activeOpacity={0.85}
+                    disabled={availableSubmitting}
+                  >
+                    <Text style={s.formCancelText}>Cancel</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[s.formSubmitBtn, availableSubmitting && s.formSubmitBtnDisabled]}
+                    onPress={() => void submitAvailableRequest()}
+                    activeOpacity={0.88}
+                    disabled={availableSubmitting}
+                  >
+                    {availableSubmitting ? (
+                      <ActivityIndicator size="small" color={colors.white} />
+                    ) : (
+                      <Text style={s.formSubmitText}>Send request</Text>
+                    )}
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : null}
+          </View>
+        );
+      })}
+    </>
+  );
+
   return (
     <View style={[s.container, { paddingTop: insets.top, paddingBottom: floatingTabBarClearance(insets.bottom) }]}>
       <StatusBar barStyle="dark-content" backgroundColor="#FFFFFF" />
@@ -919,19 +1145,21 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
           </View>
         </TouchableOpacity>
         <Text style={headerStyles.headerTitle}>Shifts</Text>
-        <TouchableOpacity
-          style={headerStyles.bellBtn}
-          activeOpacity={0.7}
-          onPress={openLogoutSweetAlert}
-          accessibilityLabel="Log out"
-        >
-          <Feather name="log-out" size={24} color={colors.primary} />
-        </TouchableOpacity>
+        <MainTabHeaderRight>
+          <TouchableOpacity
+            style={headerStyles.bellBtn}
+            activeOpacity={0.7}
+            onPress={openLogoutSweetAlert}
+            accessibilityLabel="Log out"
+          >
+            <Feather name="log-out" size={24} color={colors.primary} />
+          </TouchableOpacity>
+        </MainTabHeaderRight>
       </View>
 
       <View style={s.bodyPad}>
         <View style={s.segmentedWrap}>
-          {(['Upcoming', 'Time off'] as TabType[]).map((tab) => (
+          {(['Upcoming', 'Time off', 'Available'] as TabType[]).map((tab) => (
             <Pressable
               key={tab}
               style={[s.segmentedTab, activeTab === tab && s.segmentedTabActive]}
@@ -955,6 +1183,7 @@ export function ShiftsScreen({ isTabActive = true }: { isTabActive?: boolean }) 
         >
           {activeTab === 'Upcoming' ? (screenReady ? upcomingBody : initialLoader) : null}
           {activeTab === 'Time off' ? timeOffBody : null}
+          {activeTab === 'Available' ? availableBody : null}
         </ScrollView>
       </View>
 
@@ -1007,7 +1236,7 @@ const s = StyleSheet.create({
   },
   segmentedTabText: {
     fontFamily: fontFamily.semiBold,
-    fontSize: 14,
+    fontSize: 13,
     color: '#6B7280',
   },
   segmentedTabTextActive: {
@@ -1719,5 +1948,34 @@ const s = StyleSheet.create({
     fontSize: 14,
     color: colors.text.primary,
     lineHeight: 20,
+  },
+  availableCardTaken: {
+    opacity: 0.72,
+  },
+  availableTime: {
+    marginTop: 8,
+    fontFamily: fontFamily.semiBold,
+    fontSize: 14,
+    color: colors.text.primary,
+  },
+  availableTitle: {
+    marginTop: 4,
+    fontFamily: fontFamily.bold,
+    fontSize: 15,
+    color: colors.text.primary,
+  },
+  availableMeta: {
+    marginTop: 4,
+    fontFamily: fontFamily.regular,
+    fontSize: 13,
+    color: colors.text.secondary,
+    lineHeight: 18,
+  },
+  availableAssignedNote: {
+    marginTop: 10,
+    fontFamily: fontFamily.medium,
+    fontSize: 13,
+    color: '#374151',
+    lineHeight: 18,
   },
 });

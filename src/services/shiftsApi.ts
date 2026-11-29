@@ -1,9 +1,20 @@
 import { API_BASE_URL } from '../config/api';
+import { addIsoDays, mondayOfWeekIso } from '../utils/formatDateTime';
+import { parseTradingHours, type TradingHoursByDay } from '../utils/tradingHours';
 import { tryParseApiJson } from '../utils/parseApiJson';
 import { getAuthToken, getLastCompanySlug } from './authSessionStorage';
 import { loadAccountProfile } from './accountProfileStorage';
 
 export type ScheduleEntryType = 'shift' | 'time_off' | 'suggestion';
+
+export type ScheduleWorkLocation = {
+  id: number | null;
+  name: string | null;
+  address: string | null;
+  notes: string | null;
+  trading_hours: TradingHoursByDay | null;
+  site_information: string | null;
+};
 
 export type ScheduleDayEntry = {
   id: number | null;
@@ -17,6 +28,7 @@ export type ScheduleDayEntry = {
   notes: string | null;
   start_time: string | null;
   end_time: string | null;
+  work_location: ScheduleWorkLocation | null;
 };
 
 export type ScheduleDay = {
@@ -36,6 +48,12 @@ export type WeeklySchedulePayload = {
   scheduled_hours_label: string;
   scheduled_seconds: number;
   days: ScheduleDay[];
+  induction?: {
+    required: boolean;
+    status: string;
+    status_label: string;
+    message: string | null;
+  };
 };
 
 export type FetchWeeklyScheduleResult =
@@ -57,6 +75,32 @@ function formatApiError(parsed: unknown, raw: string, status: number): string {
   const t = raw.trim();
   if (t !== '') return t.slice(0, 600);
   return `Could not load schedule (${status}).`;
+}
+
+function scheduleText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed !== '' ? trimmed : null;
+}
+
+function mapScheduleWorkLocation(raw: unknown): ScheduleWorkLocation | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const id = typeof o.id === 'number' ? o.id : null;
+  const name = scheduleText(o.name);
+  const address = scheduleText(o.address);
+  const notes = scheduleText(o.notes);
+  const tradingHours = parseTradingHours(o.trading_hours);
+  const siteInformation = scheduleText(o.site_information);
+  if (id == null && !name && !address && !notes && !tradingHours && !siteInformation) return null;
+  return {
+    id,
+    name,
+    address,
+    notes,
+    trading_hours: tradingHours,
+    site_information: siteInformation,
+  };
 }
 
 function extractSchedule(parsed: unknown): WeeklySchedulePayload | null {
@@ -91,9 +135,24 @@ function extractSchedule(parsed: unknown): WeeklySchedulePayload | null {
               notes: typeof e.notes === 'string' ? e.notes : null,
               start_time: typeof e.start_time === 'string' ? e.start_time : null,
               end_time: typeof e.end_time === 'string' ? e.end_time : null,
+              work_location: mapScheduleWorkLocation(e.work_location),
             }))
         : [],
     }));
+
+  const inductionRaw = s.induction;
+  const induction =
+    inductionRaw && typeof inductionRaw === 'object'
+      ? {
+          required: (inductionRaw as { required?: unknown }).required === true,
+          status: String((inductionRaw as { status?: unknown }).status ?? ''),
+          status_label: String((inductionRaw as { status_label?: unknown }).status_label ?? ''),
+          message:
+            typeof (inductionRaw as { message?: unknown }).message === 'string'
+              ? (inductionRaw as { message: string }).message
+              : null,
+        }
+      : undefined;
 
   return {
     week_start: String(s.week_start ?? ''),
@@ -102,30 +161,17 @@ function extractSchedule(parsed: unknown): WeeklySchedulePayload | null {
     scheduled_hours_label: String(s.scheduled_hours_label ?? ''),
     scheduled_seconds: typeof s.scheduled_seconds === 'number' ? s.scheduled_seconds : 0,
     days,
+    induction,
   };
 }
 
-/** Local calendar YYYY-MM-DD (avoid toISOString — UTC can shift the day). */
-function toLocalIsoDate(date: Date): string {
-  const y = date.getFullYear();
-  const m = `${date.getMonth() + 1}`.padStart(2, '0');
-  const d = `${date.getDate()}`.padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-/** ISO date (YYYY-MM-DD) for Monday of the week containing `date`, in local calendar. */
+/** ISO date (YYYY-MM-DD) for Monday of the week containing `date`, in Brisbane time. */
 export function mondayOfWeek(date: Date = new Date()): string {
-  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  const day = d.getDay();
-  const diff = day === 0 ? -6 : 1 - day;
-  d.setDate(d.getDate() + diff);
-  return toLocalIsoDate(d);
+  return mondayOfWeekIso(date);
 }
 
 export function shiftWeekStart(isoMonday: string, deltaWeeks: number): string {
-  const d = new Date(`${isoMonday}T12:00:00`);
-  d.setDate(d.getDate() + deltaWeeks * 7);
-  return toLocalIsoDate(d);
+  return addIsoDays(isoMonday, deltaWeeks * 7);
 }
 
 /**

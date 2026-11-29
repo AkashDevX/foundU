@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -18,6 +18,9 @@ import type { UserProfileSnapshot } from '../../types/userProfile';
 import { colors, spacing } from '../../theme/theme';
 import { FullScreenLoader } from '../../components/FullScreenLoader';
 import { ProfilePhotoAvatar } from '../../components/ProfilePhotoAvatar';
+import { DocumentRenewalSection } from '../../components/DocumentRenewalSection';
+import { syncDocumentRenewalReminders } from '../../services/documentRenewalNative';
+import { renewalsForProfile } from '../../utils/documentRenewal';
 
 function display(v: string | undefined | null): string {
   if (v == null || String(v).trim() === '') return '—';
@@ -115,6 +118,11 @@ export function MyProfileScreen() {
     }, [refresh]),
   );
 
+  useEffect(() => {
+    if (!profile || !sessionAuthenticated) return;
+    void syncDocumentRenewalReminders(renewalsForProfile(profile));
+  }, [profile, sessionAuthenticated]);
+
   return (
     <View style={[{ flex: 1, backgroundColor: '#E8ECF1' }, { paddingTop: insets.top }]}>
       <StatusBar barStyle="dark-content" backgroundColor="#FFFFFF" />
@@ -165,6 +173,7 @@ export function MyProfileScreen() {
               </Text>
             </View>
           ) : null}
+          <DocumentRenewalSection items={renewalsForProfile(profile)} onUpdated={refresh} />
           <View style={mp.heroCard}>
             <View style={mp.heroAvatarOuter}>
               <View style={mp.heroAvatar}>
@@ -211,15 +220,17 @@ export function MyProfileScreen() {
           </SectionCard>
 
           <SectionCard icon="shield" title="Work eligibility">
-            <ProfileRow label="Visa status" value={display(profile.visaStatus)} />
-            <ProfileRow label="Unrestricted work rights (AU)" value={display(profile.unrestrictedWorkRights)} />
-            <ProfileRow label="Visa expiry" value={display(profile.visaExpiry)} />
-            <ProfileRow label="Hours per week" value={display(profile.hoursPerWeek)} />
-            <ProfileRow label="Weekly availability" value={display(profile.weeklyAvailabilitySummary)} />
+            <ProfileRow label="Visa or residency status" value={display(profile.visaStatus)} />
+            <ProfileRow label="Visa document" value={display(profile.visaDocumentUploaded)} />
+            <ProfileRow label="Unrestricted work rights in Australia" value={display(profile.unrestrictedWorkRights)} />
+            <ProfileRow label="Visa expiry date" value={display(profile.visaExpiry)} />
+            <ProfileRow label="Preferred hours per week" value={display(profile.hoursPerWeek)} />
+            <ProfileRow label="Preferred weekly availability" value={display(profile.weeklyAvailabilitySummary)} />
             <ProfileRow label="ID documents" value={display(profile.idDocumentsSummary)} isLast />
           </SectionCard>
 
           <SectionCard icon="award" title="Qualifications">
+            <ProfileRow label="Resume / CV" value={display(profile.resumeUploaded)} />
             <ProfileRow label="Police check uploaded" value={display(profile.policeCheckUploaded)} />
             <ProfileRow label="Police check expiry" value={display(profile.policeCheckExpiry)} />
             <ProfileRow label="Fit to work uploaded" value={display(profile.fitToWorkUploaded)} />

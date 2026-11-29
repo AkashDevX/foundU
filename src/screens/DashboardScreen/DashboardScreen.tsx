@@ -26,9 +26,10 @@ import type { SweetAlertProps } from '../../components/SweetAlert';
 import { useLogoutSweetAlert } from '../../context/LogoutSweetAlertContext';
 import { floatingTabBarClearance } from '../../navigation/floatingTabBarMetrics';
 import { dashboardStyles } from '../../styles/styles';
-import { colors, spacing } from '../../theme/theme';
+import { colors, fontFamily, spacing } from '../../theme/theme';
 import { API_BASE_URL } from '../../config/api';
 import { loadOpenStreetMapPreview, type MapPreviewResult } from '../../config/maps';
+import { MainTabHeaderRight } from '../../components/HeaderIncidentReportButton';
 import { getDisplayProfilePhotoUri, loadAccountProfile, welcomeDisplayName } from '../../services/accountProfileStorage';
 import { refreshAndCacheAccountProfileFromApi } from '../../services/accountProfileApi';
 import { subscribeAssignmentChange } from '../../services/assignmentEvents';
@@ -47,18 +48,21 @@ import {
   postBreakOut,
   postClockIn,
   postClockOut,
+  activeShiftWorkLocation,
   resolveGeofenceRadiusM,
   resolveGeofenceSiteCoords,
+  workLocationCoords,
   type TimeClockStatus,
 } from '../../services/timeClockApi';
 import { notifyTimeClockChange, subscribeTimeClockChange } from '../../services/timeClockEvents';
-import { formatInstantInAppTimezone } from '../../utils/formatDateTime';
+import { isInsideBreakWindow } from '../../utils/breakWindow';
+import { formatInstantInAppTimezone, todayIsoInAppTimezone } from '../../utils/formatDateTime';
+import { tradingHoursOnDate } from '../../utils/tradingHours';
 import {
   DEFAULT_GEOFENCE_RADIUS_M,
   formatZoneBadgeLabel,
-  GEOFENCE_POLL_INTERVAL_MS,
   haversineDistanceM,
-  isInsideGeofence,
+  isOutsideGeofence,
 } from '../../utils/geofence';
 import type { UserProfileSnapshot } from '../../types/userProfile';
 import { ProfilePhotoAvatar } from '../../components/ProfilePhotoAvatar';
@@ -141,12 +145,42 @@ function clockInFailureAlert(
       variant: 'info',
     };
   }
+  if (code === 'shifts_finished_today') {
+    return {
+      title: 'Shifts finished',
+      message: "You've finished all of today's shifts.",
+      variant: 'info',
+    };
+  }
   if (code === 'outside_geofence') {
     return {
       title: 'Outside work site',
       message,
       variant: 'warning',
     };
+  }
+  if (code === 'clock_in_too_early') {
+    return { title: 'Too early to clock in', message, variant: 'warning' };
+  }
+  if (code === 'clock_in_too_late') {
+    return { title: 'Clock-in window closed', message, variant: 'warning' };
+  }
+  if (code === 'clock_in_exception_pending') {
+    return { title: 'Admin permission needed', message, variant: 'warning' };
+  }
+  if (code === 'clock_out_note_required') {
+    return { title: 'Note required', message, variant: 'warning' };
+  }
+  if (code === 'clock_out_approval_pending') {
+    return {
+      title: 'Not clocked out',
+      message:
+        "You won't be clocked out until an administrator approves this. Please contact the admin for further assistance.",
+      variant: 'warning',
+    };
+  }
+  if (code === 'induction_required') {
+    return { title: 'Induction required', message, variant: 'warning' };
   }
   return {
     title: 'Clock in failed',
@@ -155,28 +189,24 @@ function clockInFailureAlert(
   };
 }
 
-function shiftIssueAlert(
-  shiftIssue: string | null | undefined,
-): { title: string; message: string; variant: NonNullable<SweetAlertProps['variant']> } | null {
-  if (shiftIssue === 'no_scheduled_shift_today') {
-    return {
-      title: 'No shift today',
-      message: "You don't have any shifts today.",
-      variant: 'info',
-    };
-  }
-  return null;
+function earlyClockOutNeedsApproval(status: TimeClockStatus | null | undefined): boolean {
+  const early = status?.early_clock_out;
+  return early?.needs_approval === true && early.approved !== true;
 }
 
 /**
- * Text for the shift pill under the clock button: while clocked in it shows when the shift ends,
- * otherwise when it starts; falls back to a clear empty state when there's no shift today.
+ * Text for the shift pill under the clock button. It only states when the shift
+ * starts (or ends, once clocked in). Whether clock-in is allowed is decided
+ * when the employee taps Clock In.
  */
 function shiftPillLabel(
   isClockedIn: boolean,
   status: TimeClockStatus | null,
   fallbackStart: string | null | undefined,
 ): string {
+  if (!isClockedIn && status?.induction_required) {
+    return 'Pass induction before clock-in or clock-out';
+  }
   const shift = status?.scheduled_shift;
   if (isClockedIn && shift?.end_label) {
     return `Shift ends at ${shift.end_label}`;
@@ -186,6 +216,11 @@ function shiftPillLabel(
   }
   if (status?.shift_issue === 'no_scheduled_shift_today') {
     return 'No shifts assigned today.';
+  }
+  const listed = status?.scheduled_shifts ?? [];
+  const everyShiftFinished = listed.length > 0 && listed.every((shift) => shift.is_finished);
+  if (status && !status.scheduled_shift && (listed.length === 0 || everyShiftFinished)) {
+    return 'No more shifts today.';
   }
   if (fallbackStart) {
     return `Shift starts at ${fallbackStart}`;
@@ -225,7 +260,7 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
   const mapLoadSeq = useRef(0);
   /** Avoid re-prompting the same outage every time the Dashboard tab remounts/activates. */
   const connectivityAlertShownRef = useRef(false);
-  const [welcomeName, setWelcomeName] = useState('there');
+  const [welcomeName, setWelcomeName] = useState('');
   const [assignmentProfile, setAssignmentProfile] = useState<UserProfileSnapshot | null>(null);
   const [clockAlert, setClockAlert] = useState<{
     title: string;
@@ -233,9 +268,22 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
     variant: NonNullable<SweetAlertProps['variant']>;
   } | null>(null);
   const [showClockOutModal, setShowClockOutModal] = useState(false);
+  const [clockOutNeedsApproval, setClockOutNeedsApproval] = useState(false);
   const [clockOutComment, setClockOutComment] = useState('');
   const isOnBreak = timeClockStatus?.is_on_break === true;
   const punchBusy = clockPunching || breakPunching;
+  const shiftRows = timeClockStatus?.scheduled_shifts ?? [];
+  const [chosenShiftId, setChosenShiftId] = useState<number | null>(null);
+  const openShiftRows = shiftRows.filter((shift) => !shift.is_finished);
+  const serverShiftId =
+    openShiftRows.find((shift) => shift.is_current)?.id ?? openShiftRows[0]?.id ?? null;
+  const selectedShiftId =
+    !isClockedIn &&
+    chosenShiftId != null &&
+    openShiftRows.some((shift) => shift.id === chosenShiftId)
+      ? chosenShiftId
+      : serverShiftId;
+  const selectedShift = openShiftRows.find((shift) => shift.id === selectedShiftId) ?? null;
 
   const showClockAlert = useCallback(
     (title: string, message: string, variant: NonNullable<SweetAlertProps['variant']>) => {
@@ -274,17 +322,66 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
     [assignmentProfile],
   );
 
+  const activeShiftSite = useMemo(
+    () =>
+      selectedShift?.work_location ??
+      activeShiftWorkLocation(shiftRows) ??
+      timeClockStatus?.work_location ??
+      null,
+    [selectedShift, shiftRows, timeClockStatus?.work_location],
+  );
+
   const geofenceSiteCoords = useMemo(() => {
+    const shiftCoords = workLocationCoords(activeShiftSite);
+    // A same-day shift has its own site. Do not fall back to the employee
+    // profile pin, or a different shift's location can read as "within range".
+    if (shiftRows.length > 0) {
+      return shiftCoords;
+    }
     return resolveGeofenceSiteCoords(
-      assignedCoords,
+      shiftCoords ?? assignedCoords,
       timeClockStatus?.open_session,
     );
-  }, [assignedCoords, timeClockStatus?.open_session]);
+  }, [activeShiftSite, assignedCoords, shiftRows.length, timeClockStatus?.open_session]);
+
+  const zoneRadiusM =
+    activeShiftSite?.geofence_radius_meters ??
+    geofenceRadiusM;
 
   const mapTargetCoords = geofenceSiteCoords ?? userCoords;
 
-  const assignedSiteName = assignmentProfile?.assignedWorkLocationName?.trim() || null;
-  const assignedSiteAddress = assignmentProfile?.assignedWorkLocationAddress?.trim() || null;
+  const assignedSiteName =
+    activeShiftSite?.name?.trim() ||
+    (shiftRows.length === 0 ? assignmentProfile?.assignedWorkLocationName?.trim() : null) ||
+    null;
+  const assignedSiteAddress =
+    activeShiftSite?.address?.trim() ||
+    (shiftRows.length === 0 ? assignmentProfile?.assignedWorkLocationAddress?.trim() : null) ||
+    null;
+  const siteDetail = (
+    fromShift: string | null | undefined,
+    fromProfile: string | null | undefined,
+  ): string | null => {
+    const shiftValue = fromShift?.trim();
+    if (shiftValue) return shiftValue;
+    if (shiftRows.length > 0) return null;
+    const profileValue = fromProfile?.trim();
+    return profileValue || null;
+  };
+  const siteInformation = siteDetail(
+    activeShiftSite?.site_information,
+    assignmentProfile?.assignedWorkLocationSiteInformation,
+  );
+  const siteNotes = siteDetail(
+    activeShiftSite?.notes,
+    assignmentProfile?.assignedWorkLocationNotes,
+  );
+  const todayTrading = tradingHoursOnDate(
+    shiftRows.length > 0
+      ? activeShiftSite?.trading_hours
+      : activeShiftSite?.trading_hours ?? assignmentProfile?.assignedWorkLocationTradingHours,
+    todayIsoInAppTimezone(),
+  );
   const siteLatKey = geofenceSiteCoords ? geofenceSiteCoords.lat.toFixed(6) : null;
   const siteLngKey = geofenceSiteCoords ? geofenceSiteCoords.lng.toFixed(6) : null;
 
@@ -316,15 +413,18 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
     };
   }, [siteLatKey, siteLngKey, geofenceSiteCoords]);
 
-  // Prefer live pin address; fall back to saved assignment address only while geocode loads.
+  // Catalog name and saved address from today's allocated shift. Reverse-geocode
+  // only fills in when that shift site has coordinates but no saved address.
   const mapTargetAddress = geofenceSiteCoords
-    ? siteAddressFromCoords || assignedSiteAddress
+    ? assignedSiteAddress || siteAddressFromCoords
     : locationAddress;
 
-  // Heading follows the place on the map (not a stale catalog name after a pin move).
-  const siteDisplayName = geofenceSiteCoords
-    ? (mapTargetAddress ? shortLocationLabel(mapTargetAddress) : assignedSiteName)
-    : locationLabel;
+  const siteDisplayName = assignedSiteName
+    || (geofenceSiteCoords
+      ? (siteAddressFromCoords ? shortLocationLabel(siteAddressFromCoords) : null)
+      : locationLabel);
+
+  const hasAssignedSite = Boolean(geofenceSiteCoords || assignedSiteName || assignedSiteAddress);
 
   const distanceToSiteM = useMemo(() => {
     if (!userCoords || !geofenceSiteCoords) return null;
@@ -337,23 +437,28 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
   }, [userCoords, geofenceSiteCoords]);
 
   const isInZone = useMemo(() => {
-    if (!userCoords || !geofenceSiteCoords) return null;
-    return isInsideGeofence(
-      { lat: userCoords.lat, lng: userCoords.lng },
-      geofenceSiteCoords,
-      geofenceRadiusM,
-      userCoords.accuracyMeters,
-    );
-  }, [userCoords, geofenceSiteCoords, geofenceRadiusM]);
+    if (!userCoords || !geofenceSiteCoords || distanceToSiteM === null) return null;
+    const user = { lat: userCoords.lat, lng: userCoords.lng };
+    // Within range means inside the radius saved on this shift's work location.
+    if (isClockedIn) {
+      return !isOutsideGeofence(
+        user,
+        geofenceSiteCoords,
+        zoneRadiusM,
+        userCoords.accuracyMeters,
+      );
+    }
+    return distanceToSiteM <= zoneRadiusM;
+  }, [distanceToSiteM, isClockedIn, userCoords, geofenceSiteCoords, zoneRadiusM]);
 
   const zoneBadgeLabel = useMemo(() => {
+    if (isClockedIn) {
+      if (isInZone === null) return null;
+      return isInZone ? 'Within range ' : 'Out of range ';
+    }
     if (distanceToSiteM === null) return null;
-    return formatZoneBadgeLabel(
-      distanceToSiteM,
-      geofenceRadiusM,
-      userCoords?.accuracyMeters,
-    );
-  }, [distanceToSiteM, geofenceRadiusM, userCoords?.accuracyMeters]);
+    return formatZoneBadgeLabel(distanceToSiteM, zoneRadiusM, 0);
+  }, [isClockedIn, isInZone, distanceToSiteM, zoneRadiusM]);
 
   const siteLat = geofenceSiteCoords?.lat ?? null;
   const siteLng = geofenceSiteCoords?.lng ?? null;
@@ -797,9 +902,11 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
     };
 
     void syncAssignment();
+    // Keep Home assignment sync lighter than GPS evaluate — overlapping `/me` +
+    // time-clock every 10s blocked other tabs on local `artisan serve`.
     const timer = setInterval(() => {
       void syncAssignment();
-    }, GEOFENCE_POLL_INTERVAL_MS);
+    }, 20_000);
 
     return () => {
       cancelled = true;
@@ -808,7 +915,11 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
   }, [isTabActive, isClockedIn]);
 
   useEffect(() => {
-    if (!isTabActive || !mapTargetCoords || locationError || locationLoading) {
+    // The allocated shift site can render before phone GPS succeeds.
+    if (!isTabActive || !mapTargetCoords) {
+      return;
+    }
+    if (!geofenceSiteCoords && (locationError || locationLoading)) {
       return;
     }
 
@@ -825,10 +936,20 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
         if (seq !== mapLoadSeq.current) return;
         setMapPreviewLoading(false);
       });
-  }, [isTabActive, mapTargetCoords, locationError, locationLoading]);
+  }, [isTabActive, mapTargetCoords, locationError, locationLoading, geofenceSiteCoords]);
 
   const handleClockPunch = async () => {
     if (punchBusy) return;
+
+    if (!isClockedIn && timeClockStatus?.induction_required) {
+      showClockAlert(
+        'Induction required',
+        timeClockStatus.induction_message ||
+          'Pass mandatory induction in the Train tab before you can clock in or clock out.',
+        'warning',
+      );
+      return;
+    }
 
     const signedIn = await getSessionAuthenticated();
     if (!signedIn) {
@@ -853,31 +974,24 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
 
     if (isClockedIn) {
       setClockOutComment('');
+      setClockPunching(true);
+      let needsApproval = earlyClockOutNeedsApproval(timeClockStatus);
+      let stillClockedIn = true;
+      try {
+        const clock = await fetchTimeClockStatus();
+        if (clock.ok) {
+          setTimeClockStatus(clock.time_clock);
+          setIsClockedIn(clock.time_clock.is_clocked_in);
+          setGeofenceRadiusM(resolveGeofenceRadiusM(clock.time_clock));
+          needsApproval = earlyClockOutNeedsApproval(clock.time_clock);
+          stillClockedIn = clock.time_clock.is_clocked_in;
+        }
+      } finally {
+        setClockPunching(false);
+      }
+      if (!stillClockedIn) return;
+      setClockOutNeedsApproval(needsApproval);
       setShowClockOutModal(true);
-      return;
-    }
-
-    if (timeClockStatus && !timeClockStatus.can_clock_in) {
-      const shiftAlert = shiftIssueAlert(timeClockStatus.shift_issue);
-      if (shiftAlert) {
-        showClockAlert(shiftAlert.title, shiftAlert.message, shiftAlert.variant);
-        return;
-      }
-      if (timeClockStatus.assignment_not_ready_reason === 'no_work_location_assigned') {
-        showClockAlert(
-          'No work site assigned',
-          'Your administrator must assign a work location before you can clock in.',
-          'info',
-        );
-      } else if (timeClockStatus.assignment_not_ready_reason === 'work_location_missing_coordinates') {
-        showClockAlert(
-          'Work site not configured',
-          'Your assigned work location needs map coordinates. Contact your administrator.',
-          'info',
-        );
-      } else {
-        showClockAlert('Cannot clock in', 'Clock in is not available right now.', 'warning');
-      }
       return;
     }
 
@@ -908,7 +1022,7 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
         accuracy_meters: position.accuracyMeters,
       };
 
-      const clockResult = await postClockIn(coords);
+      const clockResult = await postClockIn(coords, selectedShift?.id ?? null);
       if (!clockResult.ok) {
         const alert = clockInFailureAlert(clockResult.code, clockResult.message);
         showClockAlert(alert.title, alert.message, alert.variant);
@@ -923,6 +1037,9 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
         message: clockResult.message,
         source: 'manual',
       });
+      void refreshAndCacheAccountProfileFromApi().then((api) => {
+        if (api.ok) setAssignmentProfile(api.profile);
+      });
       showClockAlert('Clocked in', clockResult.message, 'success');
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Could not read GPS location.';
@@ -933,7 +1050,6 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
   };
 
   const performClockOut = async () => {
-    setShowClockOutModal(false);
     setClockPunching(true);
     try {
       const ready = await requestWorkLocationForAction();
@@ -960,9 +1076,15 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
       const trimmedComment = clockOutComment.trim();
       const clockResult = await postClockOut(coords, trimmedComment || undefined);
       if (!clockResult.ok) {
-        showClockAlert('Clock out failed', clockResult.message, 'error');
+        if (clockResult.code !== 'clock_out_note_required') {
+          setShowClockOutModal(false);
+        }
+        const alert = clockInFailureAlert(clockResult.code, clockResult.message);
+        showClockAlert(alert.title, alert.message, alert.variant);
         return;
       }
+
+      setShowClockOutModal(false);
 
       setClockOutComment('');
       setIsClockedIn(clockResult.time_clock.is_clocked_in);
@@ -972,6 +1094,9 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
         timeClock: clockResult.time_clock,
         message: clockResult.message,
         source: 'manual',
+      });
+      void refreshAndCacheAccountProfileFromApi().then((api) => {
+        if (api.ok) setAssignmentProfile(api.profile);
       });
       showClockAlert('Clocked out', clockResult.message, 'success');
     } catch (err: unknown) {
@@ -996,6 +1121,16 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
     }
 
     const onBreak = timeClockStatus?.is_on_break === true;
+    const breakWindow = timeClockStatus?.break_window;
+    if (!onBreak && breakWindow && !isInsideBreakWindow(breakWindow, Date.now())) {
+      showClockAlert(
+        'Meal break unavailable',
+        breakWindow.block_message || breakWindow.message,
+        'warning',
+      );
+      return;
+    }
+
     setBreakPunching(true);
     try {
       const ready = await requestWorkLocationForAction();
@@ -1021,7 +1156,12 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
 
       const result = onBreak ? await postBreakOut(coords) : await postBreakIn(coords);
       if (!result.ok) {
-        showClockAlert(onBreak ? 'Break out failed' : 'Break in failed', result.message, 'error');
+        const outsideWindow = result.code === 'break_outside_window';
+        showClockAlert(
+          outsideWindow ? 'Meal break unavailable' : onBreak ? 'Break out failed' : 'Break in failed',
+          result.message,
+          outsideWindow ? 'warning' : 'error',
+        );
         return;
       }
 
@@ -1046,6 +1186,123 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
     }
   };
 
+  const resolvedActiveIndex = shiftRows.findIndex((shift) => shift.id === selectedShiftId);
+  const showListedShifts = shiftRows.length > 1 || shiftRows.some((shift) => shift.is_finished);
+
+  const renderShiftPill = (label: string, onGreen: boolean) => (
+    <View style={[styles.shiftPill, onGreen ? styles.shiftPillIn : styles.shiftPillOut]}>
+      <Feather name="clock" size={20} color="#FFFFFF" />
+      <Text style={styles.shiftPillText}>{label}</Text>
+    </View>
+  );
+
+  const renderClockStatusCard = (pill: React.ReactNode, follow: boolean) => (
+    <View
+      style={[
+        styles.clockInCard,
+        isClockedIn ? styles.clockInCardIn : styles.clockInCardOut,
+        follow ? styles.shiftCardFollow : null,
+      ]}
+    >
+      <View
+        style={[
+          styles.clockInGeo,
+          styles.clockInGeo1,
+          isClockedIn ? styles.clockInGeo1In : styles.clockInGeo1Out,
+        ]}
+      />
+      <View
+        style={[
+          styles.clockInGeo,
+          styles.clockInGeo2,
+          isClockedIn ? styles.clockInGeo2In : styles.clockInGeo2Out,
+        ]}
+      />
+      <Text style={styles.statusLabel}>CURRENT STATUS</Text>
+      <View style={styles.statusRow}>
+        <View
+          style={[
+            styles.statusDot,
+            isOnBreak ? styles.statusDotBreak : isClockedIn ? styles.statusDotIn : styles.statusDotOut,
+          ]}
+        />
+        <Text
+          style={[
+            styles.statusText,
+            isOnBreak ? styles.statusTextBreak : isClockedIn ? styles.statusTextIn : styles.statusTextOut,
+          ]}
+        >
+          {isOnBreak ? 'On Break' : isClockedIn ? 'Clocked In' : 'Not Clocked In'}
+        </Text>
+      </View>
+      {isClockedIn && timeClockStatus?.open_session?.clocked_in_at ? (
+        <Text style={styles.clockSinceText}>
+          Since {formatInstantInAppTimezone(timeClockStatus.open_session.clocked_in_at)}
+        </Text>
+      ) : null}
+      {isOnBreak && timeClockStatus?.open_session?.break_started_at ? (
+        <Text style={styles.breakSinceText}>
+          Break since {formatInstantInAppTimezone(timeClockStatus.open_session.break_started_at)}
+        </Text>
+      ) : null}
+      <Pressable
+        style={[
+          styles.clockInBtn,
+          isClockedIn ? styles.clockInBtnIn : styles.clockInBtnOut,
+          !isClockedIn ? styles.clockInBtnSolo : null,
+          !workLocationReady ? { opacity: 0.45 } : null,
+        ]}
+        onPress={() => void handleClockPunch()}
+        disabled={punchBusy}
+      >
+        {clockPunching ? (
+          <ActivityIndicator
+            size="large"
+            color={isClockedIn ? '#166534' : '#991B1B'}
+            style={styles.clockInBtnIcon}
+          />
+        ) : (
+          <Feather
+            name={isClockedIn ? 'log-out' : 'log-in'}
+            size={52}
+            color={isClockedIn ? '#166534' : '#991B1B'}
+            style={styles.clockInBtnIcon}
+          />
+        )}
+        <Text style={[styles.clockInBtnText, isClockedIn ? styles.clockInBtnTextIn : styles.clockInBtnTextOut]}>
+          {isClockedIn ? 'Clock Out' : 'Clock In'}
+        </Text>
+      </Pressable>
+      {isClockedIn && !isOnBreak && timeClockStatus?.break_window ? (
+        <Text style={styles.breakHoursText}>
+          Break between {timeClockStatus.break_window.opens_label} and {timeClockStatus.break_window.closes_label}
+        </Text>
+      ) : null}
+      {isClockedIn ? (
+        <Pressable
+          style={[styles.breakBtn, isOnBreak ? styles.breakBtnOut : styles.breakBtnIn]}
+          onPress={() => void handleBreakPunch()}
+          disabled={punchBusy}
+          accessibilityLabel={isOnBreak ? 'Break out' : 'Break in'}
+        >
+          {breakPunching ? (
+            <ActivityIndicator size="small" color={isOnBreak ? '#92400E' : '#1E3A5F'} />
+          ) : (
+            <Feather
+              name={isOnBreak ? 'play' : 'coffee'}
+              size={18}
+              color={isOnBreak ? '#92400E' : '#1E3A5F'}
+            />
+          )}
+          <Text style={[styles.breakBtnText, isOnBreak ? styles.breakBtnTextOut : styles.breakBtnTextIn]}>
+            {isOnBreak ? 'Break Out' : 'Break In'}
+          </Text>
+        </Pressable>
+      ) : null}
+      {pill}
+    </View>
+  );
+
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
       <StatusBar barStyle="dark-content" backgroundColor="#FFFFFF" />
@@ -1066,14 +1323,16 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
           </View>
         </TouchableOpacity>
         <Text style={styles.headerTitle}>CruLynk</Text>
-        <TouchableOpacity
-          style={styles.bellBtn}
-          activeOpacity={0.7}
-          onPress={openLogoutSweetAlert}
-          accessibilityLabel="Log out"
-        >
-          <Feather name="log-out" size={24} color={colors.primary} strokeWidth={2} />
-        </TouchableOpacity>
+        <MainTabHeaderRight>
+          <TouchableOpacity
+            style={styles.bellBtn}
+            activeOpacity={0.7}
+            onPress={openLogoutSweetAlert}
+            accessibilityLabel="Log out"
+          >
+            <Feather name="log-out" size={24} color={colors.primary} strokeWidth={2} />
+          </TouchableOpacity>
+        </MainTabHeaderRight>
       </View>
 
       <ScrollView
@@ -1091,112 +1350,134 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
         }
       >
         <View style={styles.greetingCard}>
-          <Text style={styles.greetingText}>Welcome back,</Text>
-          <Text style={styles.userName}>{welcomeName}</Text>
+          <Text style={styles.greetingText}>Welcome !</Text>
+          {welcomeName ? <Text style={styles.userName}>{welcomeName}</Text> : null}
         </View>
 
-        <View style={[styles.clockInCard, isClockedIn ? styles.clockInCardIn : styles.clockInCardOut]}>
+        {timeClockStatus?.induction_required ? (
           <View
-            style={[
-              styles.clockInGeo,
-              styles.clockInGeo1,
-              isClockedIn ? styles.clockInGeo1In : styles.clockInGeo1Out,
-            ]}
-          />
-          <View
-            style={[
-              styles.clockInGeo,
-              styles.clockInGeo2,
-              isClockedIn ? styles.clockInGeo2In : styles.clockInGeo2Out,
-            ]}
-          />
-          <Text style={styles.statusLabel}>CURRENT STATUS</Text>
-          <View style={styles.statusRow}>
-            <View
-              style={[
-                styles.statusDot,
-                isOnBreak ? styles.statusDotBreak : isClockedIn ? styles.statusDotIn : styles.statusDotOut,
-              ]}
-            />
-            <Text
-              style={[
-                styles.statusText,
-                isOnBreak ? styles.statusTextBreak : isClockedIn ? styles.statusTextIn : styles.statusTextOut,
-              ]}
-            >
-              {isOnBreak ? 'On Break' : isClockedIn ? 'Clocked In' : 'Not Clocked In'}
-            </Text>
-          </View>
-          {isClockedIn && timeClockStatus?.open_session?.clocked_in_at ? (
-            <Text style={styles.clockSinceText}>
-              Since {formatInstantInAppTimezone(timeClockStatus.open_session.clocked_in_at)}
-            </Text>
-          ) : null}
-          {isOnBreak && timeClockStatus?.open_session?.break_started_at ? (
-            <Text style={styles.breakSinceText}>
-              Break since {formatInstantInAppTimezone(timeClockStatus.open_session.break_started_at)}
-            </Text>
-          ) : null}
-          <Pressable
-            style={[
-              styles.clockInBtn,
-              isClockedIn ? styles.clockInBtnIn : styles.clockInBtnOut,
-              !isClockedIn ? styles.clockInBtnSolo : null,
-              !workLocationReady ? { opacity: 0.45 } : null,
-            ]}
-            onPress={() => void handleClockPunch()}
-            disabled={punchBusy}
+            style={{
+              marginHorizontal: 20,
+              marginBottom: 12,
+              borderRadius: 16,
+              backgroundColor: '#FEF3C7',
+              paddingHorizontal: 16,
+              paddingVertical: 14,
+            }}
           >
-            {clockPunching ? (
-              <ActivityIndicator
-                size="large"
-                color={isClockedIn ? '#166534' : '#991B1B'}
-                style={styles.clockInBtnIcon}
-              />
-            ) : (
-              <Feather
-                name={isClockedIn ? 'log-out' : 'log-in'}
-                size={52}
-                color={isClockedIn ? '#166534' : '#991B1B'}
-                style={styles.clockInBtnIcon}
-              />
-            )}
-            <Text style={[styles.clockInBtnText, isClockedIn ? styles.clockInBtnTextIn : styles.clockInBtnTextOut]}>
-              {isClockedIn ? 'Clock Out' : 'Clock In'}
+            <Text style={{ fontFamily: fontFamily.bold, fontSize: 15, color: '#92400E' }}>
+              Induction required
             </Text>
-          </Pressable>
-          {isClockedIn ? (
-            <Pressable
-              style={[styles.breakBtn, isOnBreak ? styles.breakBtnOut : styles.breakBtnIn]}
-              onPress={() => void handleBreakPunch()}
-              disabled={punchBusy}
-              accessibilityLabel={isOnBreak ? 'Break out' : 'Break in'}
-            >
-              {breakPunching ? (
-                <ActivityIndicator size="small" color={isOnBreak ? '#92400E' : '#1E3A5F'} />
-              ) : (
-                <Feather
-                  name={isOnBreak ? 'play' : 'coffee'}
-                  size={18}
-                  color={isOnBreak ? '#92400E' : '#1E3A5F'}
-                />
-              )}
-              <Text style={[styles.breakBtnText, isOnBreak ? styles.breakBtnTextOut : styles.breakBtnTextIn]}>
-                {isOnBreak ? 'Break Out' : 'Break In'}
-              </Text>
-            </Pressable>
-          ) : null}
-          <View style={[styles.shiftPill, isClockedIn ? styles.shiftPillIn : styles.shiftPillOut]}>
-            <Feather name="clock" size={20} color="#FFFFFF" />
-            <Text style={styles.shiftPillText}>
-              {shiftPillLabel(
-                isClockedIn,
-                timeClockStatus,
-                assignmentProfile?.assignedShiftStartTime,
-              )}
+            <Text style={{ marginTop: 4, fontFamily: fontFamily.regular, fontSize: 13, lineHeight: 18, color: '#78350F' }}>
+              {timeClockStatus.induction_message ||
+                'Pass mandatory induction in the Train tab before you can be rostered or clock in and out.'}
             </Text>
           </View>
-        </View>
+        ) : null}
+
+        {showListedShifts ? (
+          <>
+            {shiftRows.map((shift, index) => {
+              const key = shift.id ?? `${shift.start_time}-${shift.end_time}`;
+              const range =
+                shift.start_label && shift.end_label
+                  ? `${shift.start_label} – ${shift.end_label}`
+                  : shift.start_label;
+              if (shift.is_finished) {
+                return (
+                  <View
+                    key={key}
+                    style={[
+                      styles.clockInCard,
+                      styles.clockInCardOut,
+                      index > 0 ? styles.shiftCardFollow : null,
+                    ]}
+                  >
+                    <View style={[styles.clockInGeo, styles.clockInGeo1, styles.clockInGeo1Out]} />
+                    <View style={[styles.clockInGeo, styles.clockInGeo2, styles.clockInGeo2Out]} />
+                    <Feather name="check-circle" size={22} color="#FFFFFF" style={styles.extraShiftIcon} />
+                    <Text style={styles.statusLabel}>CLOCKED OUT</Text>
+                    <Text style={styles.extraShiftTime}>{range}</Text>
+                  </View>
+                );
+              }
+              const label =
+                isClockedIn && shift.is_current && shift.end_label
+                  ? `Shift ends at ${shift.end_label}`
+                  : `Shift starts at ${shift.start_label}`;
+              if (shift.id != null && shift.id === selectedShiftId) {
+                return (
+                  <React.Fragment key={key}>
+                    {renderClockStatusCard(
+                      renderShiftPill(label, isClockedIn && shift.is_current),
+                      index > 0,
+                    )}
+                  </React.Fragment>
+                );
+              }
+              return (
+                <View
+                  key={key}
+                  style={[
+                    styles.clockInCard,
+                    styles.clockInCardOut,
+                    index > 0 ? styles.shiftCardFollow : null,
+                  ]}
+                >
+                  <View style={[styles.clockInGeo, styles.clockInGeo1, styles.clockInGeo1Out]} />
+                  <View style={[styles.clockInGeo, styles.clockInGeo2, styles.clockInGeo2Out]} />
+                  <Feather name="clock" size={22} color="#FFFFFF" style={styles.extraShiftIcon} />
+                  <Text style={styles.statusLabel}>
+                    {resolvedActiveIndex >= 0 && index < resolvedActiveIndex ? 'EARLIER SHIFT' : 'LATER SHIFT'}
+                  </Text>
+                  <Text style={styles.extraShiftTime}>{range}</Text>
+                  {!isClockedIn && shift.id != null ? (
+                    <Pressable
+                      style={styles.useShiftBtn}
+                      onPress={() => setChosenShiftId(shift.id)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Use the ${range} shift`}
+                    >
+                      <Text style={styles.useShiftBtnText}>Use this shift</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              );
+            })}
+            {selectedShift == null
+              ? renderClockStatusCard(
+                  renderShiftPill(
+                    shiftPillLabel(
+                      isClockedIn,
+                      timeClockStatus,
+                      assignmentProfile?.assignedShiftStartTime,
+                    ),
+                    isClockedIn,
+                  ),
+                  true,
+                )
+              : null}
+          </>
+        ) : (
+          renderClockStatusCard(
+              shiftRows.length === 1
+                ? renderShiftPill(
+                    isClockedIn && shiftRows[0].is_current && shiftRows[0].end_label
+                      ? `Shift ends at ${shiftRows[0].end_label}`
+                      : `Shift starts at ${shiftRows[0].start_label}`,
+                    isClockedIn && shiftRows[0].is_current,
+                  )
+                : renderShiftPill(
+                    shiftPillLabel(
+                      isClockedIn,
+                      timeClockStatus,
+                      assignmentProfile?.assignedShiftStartTime,
+                    ),
+                    isClockedIn,
+                  ),
+              false,
+            )
+        )}
 
         <View style={styles.locationCard}>
           <View style={styles.locationCardHeaderRow}>
@@ -1220,14 +1501,14 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
             ) : null}
           </View>
 
-          {locationLoading && (
+          {locationLoading && !hasAssignedSite && (
             <View style={styles.locationLoadingRow}>
               <ActivityIndicator size="small" color={colors.primary} />
               <Text style={[styles.locationAddress, styles.locationLoadingText]}>Getting location…</Text>
             </View>
           )}
 
-          {locationError && (
+          {locationError && !hasAssignedSite && (
             <View>
               <Text style={[styles.locationAddress, styles.locationErrorText]}>
                 {locationError === 'permission_denied'
@@ -1249,14 +1530,32 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
           )}
 
           {(mapTargetAddress || siteDisplayName || mapTargetCoords) &&
-            !locationLoading &&
-            !locationError && (
+            (hasAssignedSite || (!locationLoading && !locationError)) && (
             <>
               {siteDisplayName ? (
                 <Text style={styles.locationShortName}>{siteDisplayName}</Text>
               ) : null}
               {mapTargetAddress ? (
                 <Text style={styles.locationAddress}>{mapTargetAddress}</Text>
+              ) : null}
+              {hasAssignedSite && todayTrading ? (
+                <View style={styles.locationDetailBlock}>
+                  <Text style={styles.locationDetailLabel}>Trading hours</Text>
+                  <Text style={styles.locationDetailBody}>{todayTrading.dateLabel}</Text>
+                  <Text style={styles.locationDetailBody}>{todayTrading.hoursLabel}</Text>
+                </View>
+              ) : null}
+              {hasAssignedSite && siteInformation ? (
+                <View style={styles.locationDetailBlock}>
+                  <Text style={styles.locationDetailLabel}>Relevant site information</Text>
+                  <Text style={styles.locationDetailBody}>{siteInformation}</Text>
+                </View>
+              ) : null}
+              {hasAssignedSite && siteNotes ? (
+                <View style={styles.locationDetailBlock}>
+                  <Text style={styles.locationDetailLabel}>Instructions</Text>
+                  <Text style={styles.locationDetailBody}>{siteNotes}</Text>
+                </View>
               ) : null}
               {mapTargetCoords ? (
                 <View style={styles.locationCoordsRow}>
@@ -1277,7 +1576,7 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
             </>
           )}
 
-          {mapTargetCoords && !locationLoading && !locationError && (
+          {mapTargetCoords && (hasAssignedSite || (!locationLoading && !locationError)) && (
             <TouchableOpacity
               style={styles.locationMapTouchable}
               activeOpacity={0.92}
@@ -1323,6 +1622,18 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
             </TouchableOpacity>
           )}
 
+          {locationError === 'permission_denied' && hasAssignedSite ? (
+            <TouchableOpacity
+              style={styles.locationOpenSettingsBtn}
+              onPress={retryLocationPermission}
+              accessibilityRole="button"
+              accessibilityLabel="Allow location to check if you are at the work site"
+            >
+              <Feather name="map-pin" size={18} color={colors.white} />
+              <Text style={styles.locationOpenSettingsText}>Enable location for zone check</Text>
+            </TouchableOpacity>
+          ) : null}
+
           <View style={styles.locationRefreshRow}>
             <Text style={styles.locationCoordsText}>Update location</Text>
             <TouchableOpacity
@@ -1346,11 +1657,13 @@ export function DashboardScreen({ isTabActive = true }: { isTabActive?: boolean 
           <View style={styles.clockOutModalCard}>
             <Text style={styles.clockOutModalTitle}>Clock out</Text>
             <Text style={styles.clockOutModalSubtitle}>
-              Add an optional comment for your manager (e.g. reason for leaving early).
+              {clockOutNeedsApproval
+                ? "Leaving before your shift ends needs a note. You won't be clocked out until an administrator approves it. Please contact the admin for further assistance."
+                : 'Add an optional comment for your manager (e.g. reason for leaving early).'}
             </Text>
             <TextInput
               style={styles.clockOutModalInput}
-              placeholder="Comment (optional)"
+              placeholder={clockOutNeedsApproval ? 'Note for your manager' : 'Comment (optional)'}
               placeholderTextColor="#9CA3AF"
               value={clockOutComment}
               onChangeText={setClockOutComment}
